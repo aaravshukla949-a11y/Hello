@@ -1,0 +1,641 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Air Strings</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<style>
+html,body{margin:0;height:100%;background:#05070d;overflow:hidden;font:14px system-ui,sans-serif;color:#eef;touch-action:none;user-select:none}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover;transform:scaleX(-1);background:#05070d}
+#log{position:fixed;right:8px;bottom:calc(8px + env(safe-area-inset-bottom));width:260px;background:#000c;padding:8px;border-radius:6px;font:11px ui-monospace,monospace;white-space:pre;pointer-events:none;overflow:hidden}
+#bar{position:fixed;left:8px;bottom:calc(8px + env(safe-area-inset-bottom));display:flex;gap:8px}
+button{font:600 15px system-ui;padding:12px 16px;border:1px solid #fff5;border-radius:8px;background:#000a;color:#fff;cursor:pointer}
+button:disabled{opacity:.7;cursor:wait}
+#start{position:fixed;inset:0;margin:auto;width:220px;height:64px;font-size:18px;z-index:2}
+#msg{position:fixed;top:12px;left:12px;right:12px;text-align:center;text-shadow:0 1px 3px #000;pointer-events:none;z-index:2}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="c"></canvas>
+<div id="msg">Pinch with both hands and pull apart to make a string. Flick a finger across it to play.</div>
+<div id="log"></div>
+<div id="bar">
+  <button id="clear">Clear</button>
+  <button id="dbg">Panel</button>
+  <button id="full">Full screen</button>
+</div>
+<button id="start">Start camera</button>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const v = $('v'), c = $('c'), g = c.getContext('2d');
+const logEl = $('log'), msgEl = $('msg'), startEl = $('start');
+
+let W = 0, H = 0, invMaxDim = 1;
+let lastVw = 0, lastVh = 0, sx = 0, sy = 0, bx = 0, by = 0;
+let ac = null, out = null, model = null, stream = null;
+let last = -1, fps = 60, prevT = performance.now(), ms = 0, cpuFallback = false, detErrs = 0;
+let pendMode = 0, pendAx = 0, pendAy = 0, pendBx = 0, pendBy = 0; // 0:none 1:hands 2:touch
+let staticDirty = true, prevAnimated = true;
+const strings = [];
+
+function updateProj() {
+  if (!lastVw || !lastVh) return;
+  const k = Math.max(W / lastVw, H / lastVh);
+  const sw = lastVw * k, sh = lastVh * k;
+  sx = -sw;
+  sy = sh;
+  bx = (W + sw) * 0.5;
+  by = (H - sh) * 0.5;
+}
+
+const size = () => {
+  const d = Math.min(devicePixelRatio || 1, 1.5);
+  W = innerWidth;
+  H = innerHeight;
+  invMaxDim = 1 / Math.max(W, H, 1);
+  c.width = Math.round(W * d);
+  c.height = Math.round(H * d);
+  g.setTransform(d, 0, 0, d, 0, 0);
+  g.lineCap = 'round';
+  g.font = 'bold 16px system-ui';
+  g.textAlign = 'center';
+  updateProj();
+  staticDirty = true;
+};
+addEventListener('resize', size);
+size();
+
+const logs = [];
+const log = t => {
+  logs.unshift('> ' + t);
+  if (logs.length > 8) logs.pop();
+};
+
+/* sound: Karplus-Strong plucked string, lazy cached buffer per note index */
+const NOTES = [];
+for (let o = 2; o < 6; o++) {
+  for (const [n, s] of [['C', 0], ['D#', 3], ['F', 5], ['G', 7], ['A#', 10]]) {
+    NOTES.push({ n: n + o, f: 65.406 * 2 ** (o - 2 + s / 12) });
+  }
+}
+const NOTE_MAX = NOTES.length - 1;
+const bufs = new Array(NOTES.length);
+
+function audio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  if (!ac) {
+    ac = new AC({ latencyHint: 'interactive' });
+    out = ac.createDynamicsCompressor();
+    out.connect(ac.destination);
+  }
+  if (ac.state !== 'running') ac.resume().catch(() => {});
+}
+
+function stopVoice(s, fade = 0.05) {
+  if (!s.src || !ac) return;
+  const now = ac.currentTime, oldS = s.src, oldG = s.gain;
+  s.src = null;
+  s.gain = null;
+  try {
+    oldG.gain.cancelScheduledValues(now);
+    oldG.gain.setValueAtTime(oldG.gain.value, now);
+    oldG.gain.linearRampToValueAtTime(0, now + fade);
+    oldS.stop(now + fade + 0.01);
+  } catch {}
+}
+
+function playNote(idx, vol, owner) {
+  if (!ac) return;
+  let b = bufs[idx];
+  if (!b) {
+    const r = ac.sampleRate, len = r * 2, p = Math.round(r / NOTES[idx].f);
+    b = bufs[idx] = ac.createBuffer(1, len, r);
+    const d = b.getChannelData(0);
+    for (let i = 0; i < p; i++) d[i] = Math.random() * 2 - 1;
+    for (let i = p; i < len; i++) d[i] = 0.498 * (d[i - p] + d[i - p + 1]);
+  }
+  if (owner && owner.src) stopVoice(owner, 0.025);
+  const src = ac.createBufferSource();
+  const gain = ac.createGain();
+  src.buffer = b;
+  gain.gain.value = vol;
+  src.connect(gain).connect(out);
+  src.onended = () => {
+    src.disconnect();
+    gain.disconnect();
+    if (owner && owner.src === src) { owner.src = null; owner.gain = null; }
+  };
+  if (owner) { owner.src = src; owner.gain = gain; }
+  src.start();
+}
+
+const noteForLen = len => {
+  const idx = Math.round((1 - len * invMaxDim) * NOTE_MAX);
+  return idx < 0 ? 0 : idx > NOTE_MAX ? NOTE_MAX : idx;
+};
+
+/* sparks: compact swap-with-last pool + 8 alpha buckets via static linked lists */
+const N = 400, P = new Float32Array(N * 5);
+const SP_B = 8, SP_INV_B = 1 / SP_B;
+const spHead = new Int16Array(SP_B), spNext = new Int16Array(N);
+let spCount = 0, spOver = 0;
+
+function spark(x, y) {
+  const idx = spCount < N ? spCount++ : (spOver++ % N);
+  const o = idx * 5;
+  P[o] = x;
+  P[o + 1] = y;
+  P[o + 2] = (Math.random() - 0.5) * 4;
+  P[o + 3] = (Math.random() - 0.7) * 4;
+  P[o + 4] = 1;
+}
+
+/* strings: precomputed geometry & hsla styles */
+const HUES = [260, 45, 310, 190, 130, 10];
+const PEND_HUE_IDX = HUES.length;
+const LINE_WIDTHS = [14, 6, 2];
+const STYLES = [...HUES, 200].map(h => [
+  `hsla(${h},100%,60%,0.15)`,
+  `hsla(${h},100%,70%,0.4)`,
+  `hsla(${h},100%,92%,1)`
+]);
+let hi = 0;
+
+function add(ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, lenSq = dx * dx + dy * dy;
+  if (lenSq < 4900) return; // 70^2
+  const len = Math.sqrt(lenSq), invLen = 1 / len;
+  const noteIdx = noteForLen(len);
+  const s = {
+    ax, ay, bx, by, dx, dy, lenSq,
+    mx: (ax + bx) * 0.5, my: (ay + by) * 0.5,
+    nx: -dy * invLen * 2, ny: dx * invLen * 2,
+    minX: ax < bx ? ax : bx, maxX: ax < bx ? bx : ax,
+    minY: ay < by ? ay : by, maxY: ay < by ? by : ay,
+    noteIdx, hueIdx: hi++ % HUES.length,
+    amp: 0, t: 0, hit: 0, src: null, gain: null
+  };
+  strings.push(s);
+  if (strings.length > 6) stopVoice(strings.shift());
+  playNote(noteIdx, 0.5, s);
+  staticDirty = true;
+  log('new string ' + NOTES[noteIdx].n);
+}
+
+const MIN_FLICK_PER_MS = 0.25; // 250 px/s
+function flick(px, py, qx, qy, dt) {
+  const sLen = strings.length;
+  if (sLen === 0 || dt <= 0) return;
+  const dx = qx - px, dy = qy - py;
+  const distSq = dx * dx + dy * dy;
+  const minD = MIN_FLICK_PER_MS * dt;
+  if (distSq < minD * minD) return;
+  const pMinX = px < qx ? px : qx, pMaxX = px < qx ? qx : px;
+  const pMinY = py < qy ? py : qy, pMaxY = py < qy ? qy : py;
+  const now = performance.now();
+  let sp = -1;
+  for (let i = 0; i < sLen; i++) {
+    const s = strings[i];
+    if (now - s.hit < 150) continue;
+    if (pMaxX < s.minX || pMinX > s.maxX || pMaxY < s.minY || pMinY > s.maxY) continue;
+    const d = dx * s.dy - dy * s.dx;
+    if (d === 0) continue;
+    const rx = s.ax - px, ry = s.ay - py;
+    const t = (rx * s.dy - ry * s.dx) / d;
+    if (t < 0 || t > 1) continue;
+    const u = (rx * dy - ry * dx) / d;
+    if (u < 0 || u > 1) continue;
+    if (sp < 0) sp = Math.sqrt(distSq) / dt * 1000;
+    s.hit = now;
+    const amp = sp / 80;
+    s.amp = amp > 30 ? 30 : amp;
+    const vol = 0.25 + sp / 3000;
+    playNote(s.noteIdx, vol > 1 ? 1 : vol, s);
+    log('flick ' + (sp | 0) + ' px/s  play ' + NOTES[s.noteIdx].n);
+    const hx = s.ax + s.dx * u, hy = s.ay + s.dy * u;
+    for (let k = 0; k < 24; k++) spark(hx, hy);
+  }
+}
+
+/* hands: zero-allocation double-buffered flat arrays, pre-multiplied indices */
+const BONES = new Uint8Array([
+  0,1,1,2,2,3,3,4, 0,5,5,6,6,7,7,8, 0,9,9,10,10,11,11,12,
+  0,13,13,14,14,15,15,16, 0,17,17,18,18,19,19,20
+].map(i => i * 2));
+const TIPS = new Uint8Array([16, 24, 32, 40]); // landmarks 8,12,16,20 * 2
+const MAX_HANDS = 2;
+const handPts = [
+  [new Float32Array(42), new Float32Array(42)],
+  [new Float32Array(42), new Float32Array(42)]
+];
+const handPinch = [new Uint8Array(MAX_HANDS), new Uint8Array(MAX_HANDS)];
+const handMx = [new Float32Array(MAX_HANDS), new Float32Array(MAX_HANDS)];
+const handMy = [new Float32Array(MAX_HANDS), new Float32Array(MAX_HANDS)];
+const prevUsed = new Uint8Array(MAX_HANDS);
+let currSlot = 0, prevCount = 0, handCount = 0;
+
+function track(res, dt) {
+  const prevSlot = currSlot, nextSlot = currSlot ^ 1;
+  const lm = res.landmarks;
+  const count = lm ? Math.min(MAX_HANDS, lm.length) : 0;
+  prevUsed[0] = 0;
+  prevUsed[1] = 0;
+  let pinchCount = 0, p0 = -1, p1 = -1;
+  const cPtsArr = handPts[nextSlot], pPtsArr = handPts[prevSlot];
+  const cPinch = handPinch[nextSlot], pPinch = handPinch[prevSlot];
+  const cMx = handMx[nextSlot], cMy = handMy[nextSlot];
+
+  for (let h = 0; h < count; h++) {
+    const l = lm[h], pts = cPtsArr[h];
+    for (let i = 0; i < 21; i++) {
+      const p = l[i], j = i * 2;
+      pts[j] = bx + p.x * sx;
+      pts[j + 1] = by + p.y * sy;
+    }
+    let oldIdx = -1, bestSq = 40000; // 200^2
+    const wx = pts[0], wy = pts[1];
+    for (let k = 0; k < prevCount; k++) {
+      if (prevUsed[k]) continue;
+      const ok = pPtsArr[k], dx = ok[0] - wx, dy = ok[1] - wy;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < bestSq) { bestSq = dSq; oldIdx = k; }
+    }
+    if (oldIdx >= 0) {
+      prevUsed[oldIdx] = 1;
+      const ok = pPtsArr[oldIdx];
+      for (let j = 0; j < 42; j += 2) {
+        const dx = pts[j] - ok[j], dy = pts[j + 1] - ok[j + 1];
+        const dSq = dx * dx + dy * dy;
+        if (dSq < 1089) { // 33^2: 0.45 + d/60 < 1
+          const w = 0.45 + Math.sqrt(dSq) / 60;
+          pts[j] = ok[j] + dx * w;
+          pts[j + 1] = ok[j + 1] + dy * w;
+        }
+      }
+    }
+    const gdx = pts[8] - pts[16], gdy = pts[9] - pts[17];
+    const pdx = pts[0] - pts[18], pdy = pts[1] - pts[19];
+    const gapSq = gdx * gdx + gdy * gdy;
+    const palmSq = pdx * pdx + pdy * pdy;
+    const wasPinch = oldIdx >= 0 && pPinch[oldIdx] === 1;
+    const threshSq = wasPinch ? 0.2025 : 0.0784; // 0.45^2 : 0.28^2
+    const isPinch = gapSq < (palmSq > 0 ? palmSq : 1) * threshSq;
+    cPinch[h] = isPinch ? 1 : 0;
+
+    if (oldIdx >= 0 && !isPinch && !wasPinch && pendMode === 0) {
+      const ok = pPtsArr[oldIdx];
+      for (let t = 0; t < TIPS.length; t++) {
+        const j = TIPS[t];
+        flick(ok[j], ok[j + 1], pts[j], pts[j + 1], dt);
+      }
+    }
+    cMx[h] = (pts[8] + pts[16]) * 0.5;
+    cMy[h] = (pts[9] + pts[17]) * 0.5;
+    if (isPinch) {
+      if (pinchCount === 0) p0 = h;
+      else if (pinchCount === 1) p1 = h;
+      pinchCount++;
+    }
+  }
+
+  currSlot = nextSlot;
+  prevCount = handCount = count;
+
+  if (pendMode !== 2) {
+    if (pinchCount > 1) {
+      if (pendMode !== 1) {
+        log('both hands pinch');
+        pendMode = 1;
+      }
+      pendAx = cMx[p0]; pendAy = cMy[p0];
+      pendBx = cMx[p1]; pendBy = cMy[p1];
+    } else if (pendMode === 1) {
+      add(pendAx, pendAy, pendBx, pendBy);
+      pendMode = 0;
+    }
+  }
+}
+
+/* drawing: batched paths, precomputed styles, idle skip */
+function drawString(ax, ay, bx, by, cx, cy, bent, styles) {
+  g.beginPath();
+  g.moveTo(ax, ay);
+  if (bent) g.quadraticCurveTo(cx, cy, bx, by);
+  else g.lineTo(bx, by);
+  for (let i = 0; i < 3; i++) {
+    g.lineWidth = LINE_WIDTHS[i];
+    g.strokeStyle = styles[i];
+    g.stroke();
+  }
+}
+
+function draw(dt) {
+  const sLen = strings.length;
+  let anyVib = false;
+  for (let i = 0; i < sLen; i++) {
+    if (strings[i].amp > 0) { anyVib = true; break; }
+  }
+  const animated = handCount > 0 || pendMode > 0 || spCount > 0 || anyVib;
+  if (!animated && !prevAnimated && !staticDirty) return;
+  prevAnimated = animated;
+  staticDirty = false;
+
+  const f = dt / 16.7;
+  g.clearRect(0, 0, W, H);
+
+  if (handCount > 0) {
+    g.lineWidth = 2;
+    g.strokeStyle = '#ff2a2a';
+    g.beginPath();
+    const curPts = handPts[currSlot];
+    for (let h = 0; h < handCount; h++) {
+      const pts = curPts[h];
+      for (let i = 0; i < BONES.length; i += 2) {
+        const ai = BONES[i], bi = BONES[i + 1];
+        g.moveTo(pts[ai], pts[ai + 1]);
+        g.lineTo(pts[bi], pts[bi + 1]);
+      }
+    }
+    g.stroke();
+    g.fillStyle = '#6f3';
+    g.beginPath();
+    for (let h = 0; h < handCount; h++) {
+      const pts = curPts[h];
+      for (let i = 0; i < 42; i += 2) g.rect(pts[i] - 3, pts[i + 1] - 3, 6, 6);
+    }
+    g.fill();
+  }
+
+  if (sLen > 0 || pendMode > 0 || spCount > 0) {
+    g.globalCompositeOperation = 'lighter';
+    g.fillStyle = '#fff';
+
+    if (sLen > 0) {
+      const damp = 0.95 ** f, dtPhase = 0.9 * f;
+      for (let i = 0; i < sLen; i++) {
+        const s = strings[i];
+        if (s.amp > 0) {
+          s.t += dtPhase;
+          s.amp *= damp;
+          if (s.amp < 0.05) s.amp = 0;
+        }
+        if (s.amp > 0) {
+          const w = Math.sin(s.t) * s.amp;
+          drawString(s.ax, s.ay, s.bx, s.by, s.mx + s.nx * w, s.my + s.ny * w, true, STYLES[s.hueIdx]);
+        } else {
+          drawString(s.ax, s.ay, s.bx, s.by, 0, 0, false, STYLES[s.hueIdx]);
+        }
+      }
+      g.beginPath();
+      for (let i = 0; i < sLen; i++) {
+        const s = strings[i];
+        g.rect(s.ax - 3, s.ay - 3, 6, 6);
+        g.rect(s.bx - 3, s.by - 3, 6, 6);
+      }
+      g.fill();
+      for (let i = 0; i < sLen; i++) {
+        const s = strings[i];
+        if (s.amp > 2) g.fillText(NOTES[s.noteIdx].n, s.mx, s.my - 18);
+      }
+    }
+
+    if (pendMode > 0) {
+      drawString(pendAx, pendAy, pendBx, pendBy, 0, 0, false, STYLES[PEND_HUE_IDX]);
+      const pdx = pendBx - pendAx, pdy = pendBy - pendAy;
+      const nIdx = noteForLen(Math.sqrt(pdx * pdx + pdy * pdy));
+      g.fillText(NOTES[nIdx].n, (pendAx + pendBx) * 0.5, (pendAy + pendBy) * 0.5 - 14);
+    }
+
+    if (spCount > 0) {
+      const grav = 0.08 * f, decay = 0.025 * f;
+      spHead.fill(-1);
+      for (let i = 0; i < spCount; ) {
+        const o = i * 5;
+        const life = P[o + 4] - decay;
+        if (life <= 0) {
+          const lastO = --spCount * 5;
+          if (i !== spCount) {
+            P[o] = P[lastO]; P[o + 1] = P[lastO + 1];
+            P[o + 2] = P[lastO + 2]; P[o + 3] = P[lastO + 3];
+            P[o + 4] = P[lastO + 4];
+          }
+          continue;
+        }
+        P[o] += P[o + 2] * f;
+        P[o + 1] += P[o + 3] * f;
+        P[o + 3] += grav;
+        P[o + 4] = life;
+        const b = Math.min(SP_B - 1, (life * SP_B) | 0);
+        spNext[i] = spHead[b];
+        spHead[b] = i;
+        i++;
+      }
+      for (let b = 0; b < SP_B; b++) {
+        let idx = spHead[b];
+        if (idx < 0) continue;
+        g.globalAlpha = (b + 1) * SP_INV_B;
+        g.beginPath();
+        while (idx >= 0) {
+          const o = idx * 5;
+          g.rect(P[o], P[o + 1], 3, 3);
+          idx = spNext[idx];
+        }
+        g.fill();
+      }
+      g.globalAlpha = 1;
+    }
+
+    g.globalCompositeOperation = 'source-over';
+  }
+}
+
+let lastDet = 0, nextDet = 0, nextLog = 0;
+function loop(now) {
+  const dt = Math.min(50, now - prevT) || 16;
+  prevT = now;
+  fps += (1000 / dt - fps) * 0.05;
+  if (model && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && v.currentTime !== last && now >= nextDet) {
+    last = v.currentTime;
+    const vw = v.videoWidth, vh = v.videoHeight;
+    if (vw !== lastVw || vh !== lastVh) { lastVw = vw; lastVh = vh; updateProj(); }
+    const t0 = performance.now();
+    const ti = Math.floor(t0);
+    const t = ti > lastDet ? ti : lastDet + 1; // strictly increasing int ms for MediaPipe
+    const detDt = lastDet ? t - lastDet : 16.7;
+    try {
+      const res = model.detectForVideo(v, t);
+      const t1 = performance.now();
+      ms = t1 - t0;
+      lastDet = t;
+      nextDet = (cpuFallback || ms > 28) ? t1 + 16 : 0;
+      detErrs = 0;
+      track(res, detDt);
+    } catch (e) {
+      lastDet = t;
+      nextDet = performance.now() + 250;
+      if (++detErrs === 1) log('track err: ' + (e?.name || 'error'));
+      if (detErrs >= 5) {
+        model.close?.();
+        model = null;
+        msgEl.textContent = 'Hand tracking stopped due to an error. Touch still works: drag to make a string, swipe to play.';
+      }
+    }
+  }
+  draw(dt);
+  if (now >= nextLog) {
+    nextLog = now + 200;
+    if (!logEl.hidden) {
+      const mode = cpuFallback ? 'CPU' : 'GPU';
+      logEl.textContent = `live tracking (${mode})  ${fps | 0} fps  ${ms | 0} ms\nhands ${handCount}   strings ${strings.length}\n${logs.join('\n')}`;
+    }
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* touch & mouse: drag to make a string, swipe across to play */
+const touch = new Map();
+c.onpointerdown = e => {
+  audio();
+  c.setPointerCapture(e.pointerId);
+  const x = e.clientX, y = e.clientY;
+  let near = false;
+  for (let i = 0; i < strings.length; i++) {
+    const s = strings[i];
+    const t = (x - s.ax) * s.dx + (y - s.ay) * s.dy;
+    const u = t <= 0 ? 0 : t >= s.lenSq ? 1 : t / s.lenSq;
+    const px = s.ax + s.dx * u - x, py = s.ay + s.dy * u - y;
+    if (px * px + py * py < 3600) { near = true; break; }
+  }
+  touch.set(e.pointerId, { sx: x, sy: y, lx: x, ly: y, t: e.timeStamp, strum: near });
+};
+c.onpointermove = e => {
+  const tr = touch.get(e.pointerId);
+  if (!tr) return;
+  const x = e.clientX, y = e.clientY;
+  if (tr.strum) flick(tr.lx, tr.ly, x, y, Math.max(8, e.timeStamp - tr.t));
+  else { pendMode = 2; pendAx = tr.sx; pendAy = tr.sy; pendBx = x; pendBy = y; }
+  tr.lx = x; tr.ly = y; tr.t = e.timeStamp;
+};
+c.onpointerup = c.onpointercancel = e => {
+  const tr = touch.get(e.pointerId);
+  if (tr) {
+    if (!tr.strum) {
+      if (pendMode === 2) pendMode = 0;
+      add(tr.sx, tr.sy, tr.lx, tr.ly);
+    }
+    touch.delete(e.pointerId);
+  }
+};
+
+function stopMedia() {
+  if (stream) {
+    for (const tr of stream.getTracks()) tr.stop();
+    stream = null;
+  }
+  v.srcObject = null;
+}
+
+addEventListener('pagehide', () => {
+  stopMedia();
+  model?.close?.();
+  model = null;
+  ac?.close?.();
+  ac = null;
+});
+
+$('clear').onclick = () => {
+  for (let i = 0; i < strings.length; i++) stopVoice(strings[i]);
+  strings.length = 0;
+  staticDirty = true;
+};
+$('dbg').onclick = () => {
+  logEl.hidden = !logEl.hidden;
+  if (!logEl.hidden) nextLog = 0;
+};
+$('full').onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen?.();
+  else document.documentElement.requestFullscreen?.();
+};
+
+async function openCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    const err = new Error('getUserMedia unavailable');
+    err.name = 'NoMediaDevices';
+    throw err;
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+      audio: false
+    });
+  } catch (e) {
+    if (e && (e.name === 'OverconstrainedError' || e.name === 'ConstraintNotSatisfiedError')) {
+      return await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+    throw e;
+  }
+}
+
+startEl.onclick = async () => {
+  audio();
+  startEl.disabled = true;
+  if (!stream || !stream.active) {
+    startEl.textContent = 'Starting camera…';
+    try {
+      stream = await openCamera();
+      v.srcObject = stream;
+      await v.play();
+      log('camera started');
+    } catch (e) {
+      stopMedia();
+      startEl.disabled = false;
+      startEl.textContent = 'Try again';
+      const name = e?.name || 'Error';
+      if (name === 'NoMediaDevices') {
+        msgEl.textContent = 'Camera API unavailable in this context. Open in Chrome via http://localhost or https:// (touch/mouse still works).';
+      } else if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        msgEl.textContent = 'Camera permission denied. Allow camera access in Chrome site settings and click Try again (touch/mouse still works).';
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        msgEl.textContent = 'No camera detected on this device. Touch/mouse still works: drag to make a string, swipe to play.';
+      } else {
+        msgEl.textContent = 'Camera did not start (' + name + '). Open over https:// or http://localhost in Chrome and allow the camera. Touch/mouse still works.';
+      }
+      return;
+    }
+  }
+
+  startEl.textContent = 'Loading model…';
+  try {
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const { HandLandmarker, FilesetResolver } = await import(base + '/vision_bundle.mjs');
+    const fs = await FilesetResolver.forVisionTasks(base + '/wasm');
+    const make = delegate => HandLandmarker.createFromOptions(fs, {
+      baseOptions: {
+        delegate,
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'
+      },
+      runningMode: 'VIDEO',
+      numHands: 2
+    });
+    model = await make('GPU').catch(() => {
+      cpuFallback = true;
+      log('GPU unavailable, using CPU');
+      return make('CPU');
+    });
+    log('tracking ready (' + (cpuFallback ? 'CPU' : 'GPU') + ')');
+    startEl.remove();
+  } catch (e) {
+    startEl.disabled = false;
+    startEl.textContent = 'Retry tracking';
+    log('model load failed: ' + (e?.name || 'Error'));
+    msgEl.textContent = 'Camera is active, but hand tracking failed to load (' + (e?.name || 'Network/CORS') + '). Check internet access or serve over http://localhost in Chrome. Touch/mouse still works.';
+  }
+};
+</script>
+</body>
+</html>
